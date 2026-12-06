@@ -1,0 +1,3 @@
+# KeyCleanLock_Miya-v1.0.0
+# 本アプリは Python 標準ライブラリ（tkinter, ctypes, winsound 等）のみで動作するため、
+# 実行時に追加インストールが必要な外部パッケージはありません。
