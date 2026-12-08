@@ -16,7 +16,9 @@ dist/
 venv/
 env/
 
-# Logs / OS files
+# Logs / OS files / Local settings
 *.log
+settings.json
+settings.json.tmp
 Thumbs.db
 Desktop.ini
