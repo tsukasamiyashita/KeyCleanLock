@@ -19,6 +19,7 @@ import math
 import os
 from pathlib import Path
 import queue
+import re
 import sys
 import threading
 import time
@@ -36,7 +37,6 @@ else:
 # アプリケーション定数・ライトモード固定テーマ
 # =============================================================================
 
-APP_NAME = "KeyCleanLock_Miya-v1.1.0"
 APP_TITLE = "KeyCleanLock_Miya-v1.1.0"
 APP_VERSION = "v1.1.0"
 SETTINGS_FILENAME = "settings.json"
@@ -44,6 +44,7 @@ SINGLE_INSTANCE_MUTEX = "Local\\KeyCleanLock_Miya_SingleInstance_Mutex"
 
 HOLD_UNLOCK_SECONDS = 1.5
 MAX_RECENT_KEYS = 8
+MAX_QUEUED_EVENTS = 512
 
 UNLOCK_MODE_SINGLE = "single"
 UNLOCK_MODE_DOUBLE = "double"
@@ -611,14 +612,12 @@ MOUSE_DOWN_TO_BUTTON: dict[int, tuple[str, str]] = {
     WM_LBUTTONDOWN: ("L", "左クリック(外)"),
     WM_RBUTTONDOWN: ("R", "右クリック(外)"),
     WM_MBUTTONDOWN: ("M", "中クリック(外)"),
-    WM_XBUTTONDOWN: ("X", "サイドボタン(外)"),
 }
 
 MOUSE_UP_TO_BUTTON: dict[int, str] = {
     WM_LBUTTONUP: "L",
     WM_RBUTTONUP: "R",
     WM_MBUTTONUP: "M",
-    WM_XBUTTONUP: "X",
 }
 
 MOUSE_WHEEL_LABELS: dict[int, str] = {
@@ -627,8 +626,24 @@ MOUSE_WHEEL_LABELS: dict[int, str] = {
 }
 
 MOUSE_INTERCEPT_MESSAGES = frozenset(
-    (*MOUSE_DOWN_TO_BUTTON.keys(), *MOUSE_UP_TO_BUTTON.keys(), *MOUSE_WHEEL_LABELS.keys())
+    (
+        *MOUSE_DOWN_TO_BUTTON.keys(),
+        *MOUSE_UP_TO_BUTTON.keys(),
+        WM_XBUTTONDOWN,
+        WM_XBUTTONUP,
+        *MOUSE_WHEEL_LABELS.keys(),
+    )
 )
+
+
+def resolve_xbutton_info(mouse_data: int) -> tuple[str, str]:
+    """WM_XBUTTONDOWN / WM_XBUTTONUP の mouseData 上位ワードから X1/X2 を区別する。"""
+    xbtn = (mouse_data >> 16) & 0xFFFF
+    if xbtn == 1:
+        return "X1", "戻るボタン(外)"
+    if xbtn == 2:
+        return "X2", "進むボタン(外)"
+    return f"X{xbtn}", "サイドボタン(外)"
 
 
 def is_point_inside_process(pt: wintypes.POINT, target_pid: int) -> bool:
@@ -657,27 +672,32 @@ def is_point_in_rects(
 
 @dataclass(frozen=True)
 class BlockedInputEvent:
-    """ブロックされた入力イベント（キーボードまたはアプリ外クリック）。"""
+    """ブロックされた入力イベント（キー名解決は GUI スレッド側で遅延実行する）。"""
 
     kind: str  # "key" | "mouse"
-    label: str
     timestamp: float
+    label: str = ""
+    vk_code: int = 0
+    scan_code: int = 0
+    flags: int = 0
 
     @property
     def display_name(self) -> str:
-        return self.label
+        if self.label:
+            return self.label
+        return get_key_display_name(self.vk_code, self.scan_code, self.flags)
 
 
 class InputBlocker:
     """専用スレッド上で WH_KEYBOARD_LL / WH_MOUSE_LL を実行し、入力を安全に遮断する。
 
     特徴:
-    - キーボード入力はシステム全体で完全に遮断する。
-    - 外部クリック無効化が有効な場合、本アプリプロセス外のウィンドウ上での
-      クリック・スクロール操作を遮断する（カーソル移動および本アプリ上の操作は許可）。
-    - コールバック内では GUI 操作を一切行わず軽量に処理して即座に返すため、
-      Windows の LowLevelHooksTimeout を引き起こさない。
-    - 停止時は遮断フラグを即座に False にし、WM_QUIT 送信後に両フックを確実に解放する。
+    - キーボード入力はシステム全体で完全に遮断し、コールバック内では生コードのみ記録して
+      即座に 1 を返す（Win32 API によるキー名解決を GUI スレッドへ逃がし高速化）。
+    - 外部クリック無効化が有効なときだけ WH_MOUSE_LL を登録し、オフ時のオーバーヘッドをゼロ化。
+    - マウスフック内は先に高速な整数矩形判定を行い、許可ボタン内の場合のみ Win32 API で
+      プロセス確認を行うことで応答を最小化する。
+    - ボタン押下追跡はフック専用スレッドのローカル状態で完結させスレッドセーフを保証する。
     """
 
     def __init__(self) -> None:
@@ -692,10 +712,11 @@ class InputBlocker:
         self._mouse_hook_handle: Optional[int] = None
         self._kbd_hook_proc = None  # GC 防止のため参照を保持
         self._mouse_hook_proc = None  # GC 防止のため参照を保持
-        self._blocked_mouse_buttons: set[str] = set()
+        self._queue_ready_event = threading.Event()
         self._ready_event = threading.Event()
         self._start_error: Optional[str] = None
         self._event_queue: queue.SimpleQueue[BlockedInputEvent] = queue.SimpleQueue()
+        self._dropped_events = 0
         atexit.register(self.stop)
 
     @property
@@ -709,8 +730,6 @@ class InputBlocker:
     def set_block_outside_mouse(self, enabled: bool) -> None:
         """許可ボタン以外のマウス・タッチパッドクリック無効化のオン／オフを切り替える。"""
         self._block_outside_mouse = bool(enabled)
-        if not self._block_outside_mouse:
-            self._blocked_mouse_buttons.clear()
 
     def set_allowed_rects(
         self, rects: tuple[tuple[int, int, int, int], ...]
@@ -718,21 +737,30 @@ class InputBlocker:
         """ロック中にクリックを許可するスクリーン座標矩形のリストを更新する。"""
         self._allowed_rects = rects
 
-    def start(self, *, block_outside_mouse: Optional[bool] = None) -> tuple[bool, str]:
-        """キーボードおよび（設定に応じて）アプリ外マウスクリックのブロックを開始する。"""
+    def start(
+        self,
+        *,
+        block_outside_mouse: Optional[bool] = None,
+        allowed_rects: Optional[tuple[tuple[int, int, int, int], ...]] = None,
+    ) -> tuple[bool, str]:
+        """キーボードおよび（設定に応じて）許可ボタン外クリックのブロックを開始する。"""
         if sys.platform != "win32" or USER32 is None or KERNEL32 is None:
             return False, "この機能は Windows 環境でのみ利用できます。"
 
         with self._state_lock:
             if block_outside_mouse is not None:
                 self._block_outside_mouse = bool(block_outside_mouse)
+            if allowed_rects is not None:
+                self._allowed_rects = allowed_rects
 
             if self._blocking and self._thread is not None and self._thread.is_alive():
                 return True, ""
 
+            self._queue_ready_event.clear()
             self._ready_event.clear()
             self._start_error = None
-            self._blocked_mouse_buttons.clear()
+            self._thread_id = None
+            self._dropped_events = 0
             self._drain_internal_queue()
 
             self._blocking = True
@@ -758,15 +786,21 @@ class InputBlocker:
         """入力ブロックを停止し、登録したすべての OS フックを確実に解放する。"""
         with self._state_lock:
             self._blocking = False
-            self._blocked_mouse_buttons.clear()
             thread = self._thread
             thread_id = self._thread_id
 
+        if thread is not None and thread.is_alive() and thread_id is None:
+            self._queue_ready_event.wait(timeout=0.5)
+            thread_id = self._thread_id
+
         if thread_id and USER32 is not None:
-            try:
-                USER32.PostThreadMessageW(thread_id, WM_QUIT, 0, 0)
-            except OSError:
-                pass
+            for _ in range(3):
+                try:
+                    if USER32.PostThreadMessageW(thread_id, WM_QUIT, 0, 0):
+                        break
+                except OSError:
+                    break
+                time.sleep(0.01)
 
         if thread is not None and thread.is_alive() and thread is not threading.current_thread():
             thread.join(timeout=2.0)
@@ -779,15 +813,24 @@ class InputBlocker:
             self._kbd_hook_proc = None
             self._mouse_hook_proc = None
 
-    def drain_events(self, limit: int = 200) -> list[BlockedInputEvent]:
-        """キューに溜まったブロック済み入力イベントを GUI スレッドからまとめて取り出す。"""
+    def drain_events(self) -> tuple[list[BlockedInputEvent], int]:
+        """キューに溜まったブロック済みイベントと上限超過ドロップ数をすべて取り出す。"""
         events: list[BlockedInputEvent] = []
-        for _ in range(limit):
+        while True:
             try:
                 events.append(self._event_queue.get_nowait())
             except queue.Empty:
                 break
-        return events
+        dropped = self._dropped_events
+        if dropped:
+            self._dropped_events = 0
+        return events, dropped
+
+    def _enqueue_event(self, event: BlockedInputEvent) -> None:
+        if self._event_queue.qsize() >= MAX_QUEUED_EVENTS:
+            self._dropped_events += 1
+            return
+        self._event_queue.put_nowait(event)
 
     def _drain_internal_queue(self) -> None:
         while True:
@@ -809,12 +852,15 @@ class InputBlocker:
     def _hook_thread_main(self) -> None:
         kbd_hook = None
         mouse_hook = None
+        blocked_buttons: set[str] = set()
+        install_mouse_hook = self._block_outside_mouse
         try:
             self._thread_id = int(KERNEL32.GetCurrentThreadId())
 
             # PostThreadMessageW が確実に届くよう、先にメッセージキューを生成する
             msg = wintypes.MSG()
             USER32.PeekMessageW(ctypes.byref(msg), None, 0, 0, PM_NOREMOVE)
+            self._queue_ready_event.set()
 
             @LowLevelHookProc
             def _low_level_keyboard_proc(
@@ -827,16 +873,13 @@ class InputBlocker:
                                 ctypes.c_void_p(l_param),
                                 ctypes.POINTER(KBDLLHOOKSTRUCT),
                             ).contents
-                            key_name = get_key_display_name(
-                                int(kb_struct.vkCode),
-                                int(kb_struct.scanCode),
-                                int(kb_struct.flags),
-                            )
-                            self._event_queue.put_nowait(
+                            self._enqueue_event(
                                 BlockedInputEvent(
                                     kind="key",
-                                    label=key_name,
                                     timestamp=time.monotonic(),
+                                    vk_code=int(kb_struct.vkCode),
+                                    scan_code=int(kb_struct.scanCode),
+                                    flags=int(kb_struct.flags),
                                 )
                             )
                         return 1
@@ -858,11 +901,10 @@ class InputBlocker:
                         and l_param
                     ):
                         # BUTTONUP は対応する BUTTONDOWN をブロックしたときだけ遮断する
-                        # （アプリ内ドラッグ操作の終了を妨げないため）
                         if w_param in MOUSE_UP_TO_BUTTON:
                             btn_id = MOUSE_UP_TO_BUTTON[w_param]
-                            if btn_id in self._blocked_mouse_buttons:
-                                self._blocked_mouse_buttons.discard(btn_id)
+                            if btn_id in blocked_buttons:
+                                blocked_buttons.discard(btn_id)
                                 return 1
                             return USER32.CallNextHookEx(
                                 mouse_hook, n_code, w_param, l_param
@@ -872,24 +914,45 @@ class InputBlocker:
                             ctypes.c_void_p(l_param),
                             ctypes.POINTER(MSLLHOOKSTRUCT),
                         ).contents
+
+                        if w_param == WM_XBUTTONUP:
+                            btn_id, _ = resolve_xbutton_info(int(ms_struct.mouseData))
+                            if btn_id in blocked_buttons:
+                                blocked_buttons.discard(btn_id)
+                                return 1
+                            return USER32.CallNextHookEx(
+                                mouse_hook, n_code, w_param, l_param
+                            )
+
+                        # 高速な整数矩形判定を先に行い、矩形内の場合のみ Win32 API でプロセス検証
                         allowed_rects = self._allowed_rects
-                        is_allowed_target = is_point_inside_process(
-                            ms_struct.pt, self._process_id
-                        ) and (
-                            not allowed_rects
-                            or is_point_in_rects(ms_struct.pt, allowed_rects)
-                        )
+                        if allowed_rects:
+                            is_allowed_target = is_point_in_rects(
+                                ms_struct.pt, allowed_rects
+                            ) and is_point_inside_process(
+                                ms_struct.pt, self._process_id
+                            )
+                        else:
+                            is_allowed_target = is_point_inside_process(
+                                ms_struct.pt, self._process_id
+                            )
+
                         if not is_allowed_target:
                             if w_param in MOUSE_DOWN_TO_BUTTON:
                                 btn_id, label = MOUSE_DOWN_TO_BUTTON[w_param]
-                                self._blocked_mouse_buttons.add(btn_id)
+                                blocked_buttons.add(btn_id)
+                            elif w_param == WM_XBUTTONDOWN:
+                                btn_id, label = resolve_xbutton_info(
+                                    int(ms_struct.mouseData)
+                                )
+                                blocked_buttons.add(btn_id)
                             else:
                                 label = MOUSE_WHEEL_LABELS.get(w_param, "マウス操作(外)")
-                            self._event_queue.put_nowait(
+                            self._enqueue_event(
                                 BlockedInputEvent(
                                     kind="mouse",
-                                    label=label,
                                     timestamp=time.monotonic(),
+                                    label=label,
                                 )
                             )
                             return 1
@@ -898,8 +961,6 @@ class InputBlocker:
                 return USER32.CallNextHookEx(mouse_hook, n_code, w_param, l_param)
 
             self._kbd_hook_proc = _low_level_keyboard_proc
-            self._mouse_hook_proc = _low_level_mouse_proc
-
             kbd_hook = self._register_hook(WH_KEYBOARD_LL, self._kbd_hook_proc)
             if not kbd_hook:
                 err_code = ctypes.get_last_error()
@@ -910,15 +971,17 @@ class InputBlocker:
                 self._ready_event.set()
                 return
 
-            mouse_hook = self._register_hook(WH_MOUSE_LL, self._mouse_hook_proc)
-            if not mouse_hook:
-                err_code = ctypes.get_last_error()
-                self._start_error = (
-                    f"マウスフックの登録に失敗しました (Windows エラーコード: {err_code})。"
-                )
-                self._blocking = False
-                self._ready_event.set()
-                return
+            if install_mouse_hook:
+                self._mouse_hook_proc = _low_level_mouse_proc
+                mouse_hook = self._register_hook(WH_MOUSE_LL, self._mouse_hook_proc)
+                if not mouse_hook:
+                    err_code = ctypes.get_last_error()
+                    self._start_error = (
+                        f"マウスフックの登録に失敗しました (Windows エラーコード: {err_code})。"
+                    )
+                    self._blocking = False
+                    self._ready_event.set()
+                    return
 
             self._kbd_hook_handle = kbd_hook
             self._mouse_hook_handle = mouse_hook
@@ -933,6 +996,7 @@ class InputBlocker:
         except Exception as exc:
             self._start_error = f"入力フック処理でエラーが発生しました: {exc}"
             self._blocking = False
+            self._queue_ready_event.set()
             self._ready_event.set()
         finally:
             if mouse_hook and USER32 is not None:
@@ -948,7 +1012,7 @@ class InputBlocker:
             self._kbd_hook_handle = None
             self._mouse_hook_handle = None
             self._blocking = False
-            self._blocked_mouse_buttons.clear()
+            blocked_buttons.clear()
 
 
 # =============================================================================
@@ -983,6 +1047,7 @@ class InteractiveActionButton(tk.Canvas):
     """シングルクリック・ダブルクリック・長押し進捗バーに対応した角丸アクションボタン。
 
     takefocus=0 に設定することで、キーボードフォーカスによる誤作動を構造的に排除する。
+    外枠角丸ポリゴンの頂点座標をサイズ変更時のみキャッシュし、描画負荷を抑える。
     """
 
     def __init__(
@@ -990,7 +1055,6 @@ class InteractiveActionButton(tk.Canvas):
         parent: tk.Misc,
         height: int = 62,
         radius: int = 12,
-        compact: bool = False,
         on_trigger: Optional[Callable[[], None]] = None,
         on_hint: Optional[Callable[[str], None]] = None,
     ) -> None:
@@ -1004,7 +1068,6 @@ class InteractiveActionButton(tk.Canvas):
             takefocus=0,
         )
         self._radius = radius
-        self._compact = compact
         self._on_trigger = on_trigger
         self._on_hint = on_hint
 
@@ -1025,12 +1088,18 @@ class InteractiveActionButton(tk.Canvas):
         self._hold_after_id: Optional[str] = None
         self._hold_triggered = False
 
+        self._cached_size: tuple[int, int] = (0, 0)
+        self._cached_bg_pts: list[float] = []
+
         self.bind("<Configure>", lambda _e: self._redraw())
         self.bind("<Enter>", self._on_enter)
         self.bind("<Leave>", self._on_leave)
         self.bind("<ButtonPress-1>", self._on_press)
         self.bind("<ButtonRelease-1>", self._on_release)
         self.bind("<Double-Button-1>", self._on_double_click)
+
+    def cleanup(self) -> None:
+        self._cancel_hold()
 
     def configure_appearance(
         self,
@@ -1161,8 +1230,12 @@ class InteractiveActionButton(tk.Canvas):
             fill_color = self._color_normal
 
         pad = 2
-        pts = build_rounded_rect_points(pad, pad, w - pad, h - pad, self._radius)
-        self.create_polygon(pts, fill=fill_color, outline="", smooth=False)
+        if self._cached_size != (w, h):
+            self._cached_size = (w, h)
+            self._cached_bg_pts = build_rounded_rect_points(
+                pad, pad, w - pad, h - pad, self._radius
+            )
+        self.create_polygon(self._cached_bg_pts, fill=fill_color, outline="", smooth=False)
 
         # 長押し時の進捗オーバーレイ
         if self._mode == "hold" and self._hold_progress > 0.0:
@@ -1185,17 +1258,13 @@ class InteractiveActionButton(tk.Canvas):
 
         if self._mode == "hold" and self._hold_progress > 0.0:
             remain = max(0.0, self._hold_seconds * (1.0 - self._hold_progress))
-            display_title = (
-                f"長押し中... あと {remain:.1f} 秒"
-                if not self._compact
-                else f"あと {remain:.1f}秒"
-            )
-            display_sub = "そのまま押し続けて解除" if not self._compact else ""
+            display_title = f"長押し中... あと {remain:.1f} 秒"
+            display_sub = "そのまま押し続けて解除"
         else:
             display_title = self._title
             display_sub = self._subtitle
 
-        if display_sub and not self._compact:
+        if display_sub:
             self.create_text(
                 cx,
                 cy - 9,
@@ -1211,13 +1280,12 @@ class InteractiveActionButton(tk.Canvas):
                 font=(Theme.FONT_FAMILY, 9),
             )
         else:
-            font_size = 10 if self._compact else 12
             self.create_text(
                 cx,
                 cy,
                 text=display_title,
                 fill="#FFFFFF",
-                font=(Theme.FONT_FAMILY, font_size, "bold"),
+                font=(Theme.FONT_FAMILY, 12, "bold"),
             )
 
 
@@ -1289,6 +1357,308 @@ class StatusBadgeCanvas(tk.Canvas):
             )
 
 
+FALLBACK_HELP_MARKDOWN = f"""# {APP_TITLE}
+
+## 基本的な使い方
+
+1. 「ロック・解除設定」から、お好みのマウス解除方法や自動解除タイマーを選びます。
+2. 次回以降も同じ設定を使いたい場合は、設定欄の右上にある「設定を保存」ボタンをクリックします。
+3. 青い「ロックして掃除を開始」ボタンをクリックするとロックが始まります。
+4. ロック中は赤い解除ボタンと「+1分延長」ボタン以外は操作できなくなります。
+5. 掃除が終わったら赤い解除ボタンをマウスで操作してロックを解除します。
+
+## ご注意
+
+- Windows の仕様上、Ctrl + Alt + Delete はブロックできません。
+- 管理者権限で開いた別画面を選択中はロックが効かない場合があるため、本アプリを表示したまま掃除してください。
+- 設定はアプリと同じフォルダ内の `settings.json` に保存されます。
+"""
+
+
+def load_help_markdown() -> str:
+    """同梱された README.md を読み込み、存在しない場合は内蔵ガイド文を返す。"""
+    readme_path = get_resource_path("README.md")
+    if readme_path.exists():
+        try:
+            text = readme_path.read_text(encoding="utf-8").strip()
+            if text:
+                return text
+        except OSError:
+            pass
+    return FALLBACK_HELP_MARKDOWN
+
+
+class HelpDialog(tk.Toplevel):
+    """操作方法・設定説明・注意事項を見やすく表示するライトモード固定ヘルプウィンドウ。"""
+
+    def __init__(
+        self,
+        parent: tk.Tk,
+        markdown_text: str,
+        on_closed: Optional[Callable[[], None]] = None,
+    ) -> None:
+        super().__init__(parent)
+        self._on_closed = on_closed
+        self.title(f"使い方・操作ガイド - {APP_TITLE}")
+        self.configure(bg=Theme.BG_APP)
+        self.minsize(460, 400)
+        self.protocol("WM_DELETE_WINDOW", self.close)
+        self.bind("<Escape>", lambda _e: self.close())
+        self.bind("<MouseWheel>", self._on_mousewheel)
+
+        icon_path = get_resource_path("icon.ico")
+        if icon_path.exists():
+            try:
+                self.iconbitmap(str(icon_path))
+            except tk.TclError:
+                pass
+
+        self._build_ui(markdown_text)
+        self._position_window(parent)
+        force_light_titlebar(self)
+
+    def _build_ui(self, markdown_text: str) -> None:
+        container = tk.Frame(self, bg=Theme.BG_APP, padx=16, pady=14)
+        container.pack(fill=tk.BOTH, expand=True)
+
+        # ヘッダー
+        header = tk.Frame(container, bg=Theme.BG_APP)
+        header.pack(fill=tk.X, pady=(0, 10))
+
+        tk.Label(
+            header,
+            text="使い方・操作ガイド",
+            bg=Theme.BG_APP,
+            fg=Theme.TEXT_PRIMARY,
+            font=(Theme.FONT_FAMILY, 13, "bold"),
+            anchor="w",
+        ).pack(side=tk.LEFT)
+
+        tk.Label(
+            header,
+            text=f" {APP_VERSION} ",
+            bg="#E2E8F0",
+            fg=Theme.TEXT_SECONDARY,
+            font=(Theme.FONT_FAMILY, 8, "bold"),
+            padx=5,
+            pady=2,
+        ).pack(side=tk.LEFT, padx=(8, 0), pady=(2, 0))
+
+        # 本文カード（スクロール可能）
+        card = tk.Frame(
+            container,
+            bg=Theme.BG_CARD,
+            highlightbackground=Theme.BORDER_CARD,
+            highlightthickness=1,
+            padx=2,
+            pady=2,
+        )
+        card.pack(fill=tk.BOTH, expand=True, pady=(0, 12))
+
+        scrollbar = ttk.Scrollbar(card, orient=tk.VERTICAL)
+        scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+
+        self.text_widget = tk.Text(
+            card,
+            wrap=tk.WORD,
+            bg=Theme.BG_CARD,
+            fg=Theme.TEXT_SECONDARY,
+            font=(Theme.FONT_FAMILY, 9),
+            relief=tk.FLAT,
+            bd=0,
+            padx=14,
+            pady=12,
+            spacing1=2,
+            spacing2=2,
+            spacing3=4,
+            cursor="arrow",
+            selectbackground=Theme.CHIP_LATEST_BG,
+            selectforeground=Theme.TEXT_PRIMARY,
+            yscrollcommand=scrollbar.set,
+        )
+        self.text_widget.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        scrollbar.configure(command=self.text_widget.yview)
+        self.text_widget.bind("<MouseWheel>", self._on_mousewheel)
+
+        self._configure_text_tags()
+        self._render_markdown(markdown_text)
+        self.text_widget.configure(state=tk.DISABLED)
+
+        # フッター（閉じるボタン）
+        footer = tk.Frame(container, bg=Theme.BG_APP)
+        footer.pack(fill=tk.X)
+
+        tk.Label(
+            footer,
+            text="Esc キーまたは「閉じる」ボタンでメイン画面に戻ります。",
+            bg=Theme.BG_APP,
+            fg=Theme.TEXT_MUTED,
+            font=(Theme.FONT_FAMILY, 8),
+        ).pack(side=tk.LEFT)
+
+        btn_close = tk.Button(
+            footer,
+            text="閉じる",
+            command=self.close,
+            bg=Theme.IDLE_ACCENT,
+            fg="#FFFFFF",
+            activebackground=Theme.IDLE_HOVER,
+            activeforeground="#FFFFFF",
+            relief=tk.FLAT,
+            bd=0,
+            padx=18,
+            pady=6,
+            font=(Theme.FONT_FAMILY, 9, "bold"),
+            cursor="hand2",
+        )
+        btn_close.pack(side=tk.RIGHT)
+        btn_close.bind("<Enter>", lambda _e: btn_close.configure(bg=Theme.IDLE_HOVER))
+        btn_close.bind("<Leave>", lambda _e: btn_close.configure(bg=Theme.IDLE_ACCENT))
+
+    def _configure_text_tags(self) -> None:
+        tw = self.text_widget
+        tw.tag_configure(
+            "h1",
+            font=(Theme.FONT_FAMILY, 13, "bold"),
+            foreground=Theme.TEXT_PRIMARY,
+            spacing1=4,
+            spacing3=8,
+        )
+        tw.tag_configure(
+            "h2",
+            font=(Theme.FONT_FAMILY, 11, "bold"),
+            foreground=Theme.IDLE_TEXT,
+            spacing1=12,
+            spacing3=4,
+        )
+        tw.tag_configure(
+            "h3",
+            font=(Theme.FONT_FAMILY, 10, "bold"),
+            foreground=Theme.TEXT_PRIMARY,
+            spacing1=8,
+            spacing3=2,
+        )
+        tw.tag_configure(
+            "body",
+            font=(Theme.FONT_FAMILY, 9),
+            foreground=Theme.TEXT_SECONDARY,
+        )
+        tw.tag_configure(
+            "indent_body",
+            font=(Theme.FONT_FAMILY, 9),
+            foreground=Theme.TEXT_SECONDARY,
+            lmargin1=24,
+            lmargin2=24,
+        )
+        tw.tag_configure(
+            "bullet",
+            font=(Theme.FONT_FAMILY, 9),
+            foreground=Theme.TEXT_SECONDARY,
+            lmargin1=12,
+            lmargin2=24,
+        )
+        tw.tag_configure(
+            "subbullet",
+            font=(Theme.FONT_FAMILY, 9),
+            foreground=Theme.TEXT_SECONDARY,
+            lmargin1=28,
+            lmargin2=40,
+        )
+        tw.tag_configure(
+            "note",
+            font=(Theme.FONT_FAMILY, 8),
+            foreground=Theme.WARN_TEXT,
+            background=Theme.WARN_BG,
+            lmargin1=8,
+            lmargin2=8,
+            spacing1=4,
+            spacing3=4,
+        )
+        tw.tag_configure(
+            "code",
+            font=("Consolas", 9),
+            foreground=Theme.IDLE_TEXT,
+            background=Theme.CHIP_BG,
+        )
+
+    def _insert_with_inline_code(self, text: str, base_tag: str) -> None:
+        parts = re.split(r"(`[^`]+`)", text)
+        for part in parts:
+            if not part:
+                continue
+            if part.startswith("`") and part.endswith("`") and len(part) >= 2:
+                self.text_widget.insert(tk.END, f" {part[1:-1]} ", (base_tag, "code"))
+            else:
+                self.text_widget.insert(tk.END, part, (base_tag,))
+
+    def _render_markdown(self, markdown_text: str) -> None:
+        lines = markdown_text.splitlines()
+        for raw_line in lines:
+            stripped = raw_line.strip()
+            if not stripped:
+                self.text_widget.insert(tk.END, "\n")
+                continue
+
+            if stripped.startswith("### "):
+                self._insert_with_inline_code(stripped[4:], "h3")
+                self.text_widget.insert(tk.END, "\n")
+            elif stripped.startswith("## "):
+                self._insert_with_inline_code(stripped[3:], "h2")
+                self.text_widget.insert(tk.END, "\n")
+            elif stripped.startswith("# "):
+                self._insert_with_inline_code(stripped[2:], "h1")
+                self.text_widget.insert(tk.END, "\n")
+            elif raw_line.startswith("  - "):
+                self._insert_with_inline_code(f"・{raw_line[4:]}", "subbullet")
+                self.text_widget.insert(tk.END, "\n")
+            elif raw_line.startswith("  ") and not stripped.startswith("- "):
+                self._insert_with_inline_code(stripped, "indent_body")
+                self.text_widget.insert(tk.END, "\n")
+            elif stripped.startswith("- "):
+                self._insert_with_inline_code(f"● {stripped[2:]}", "bullet")
+                self.text_widget.insert(tk.END, "\n")
+            elif re.match(r"^\d+\.\s+", stripped):
+                self._insert_with_inline_code(stripped, "bullet")
+                self.text_widget.insert(tk.END, "\n")
+            elif stripped.startswith("※"):
+                self._insert_with_inline_code(stripped, "note")
+                self.text_widget.insert(tk.END, "\n")
+            else:
+                self._insert_with_inline_code(stripped, "body")
+                self.text_widget.insert(tk.END, "\n")
+
+    def _position_window(self, parent: tk.Tk) -> None:
+        self.update_idletasks()
+        w, h = 560, 560
+        screen_w = self.winfo_screenwidth()
+        screen_h = self.winfo_screenheight()
+        try:
+            px = parent.winfo_rootx() + 28
+            py = parent.winfo_rooty() + 28
+        except tk.TclError:
+            px = (screen_w - w) // 2
+            py = (screen_h - h) // 2
+        x = max(16, min(px, screen_w - w - 16))
+        y = max(16, min(py, screen_h - h - 48))
+        self.geometry(f"{w}x{h}+{x}+{y}")
+
+    def _on_mousewheel(self, event: tk.Event) -> str:
+        delta = -1 if event.delta > 0 else 1
+        self.text_widget.yview_scroll(delta * 3, "units")
+        return "break"
+
+    def close(self) -> None:
+        callback = self._on_closed
+        self._on_closed = None
+        try:
+            if self.winfo_exists():
+                self.destroy()
+        except tk.TclError:
+            pass
+        if callback is not None:
+            callback()
+
+
 # =============================================================================
 # メインデスクトップアプリケーション
 # =============================================================================
@@ -1320,6 +1690,8 @@ class KeyCleanLockApp:
         self._ui_loop_id: Optional[str] = None
         self._hint_clear_id: Optional[str] = None
         self._save_status_clear_id: Optional[str] = None
+        self._help_window: Optional[HelpDialog] = None
+        self._last_timer_cache: Optional[tuple[str, str, int, str]] = None
 
         # 設定変数（保存済み設定を復元）
         self.unlock_mode_var = tk.StringVar(value=loaded_settings.unlock_mode)
@@ -1344,11 +1716,10 @@ class KeyCleanLockApp:
         self._configure_window()
         self._configure_styles()
         self._build_normal_view()
-        self._center_window()
         self._refresh_all_ui()
+        self._center_window()
 
         self._initializing = False
-        self._start_ui_loop()
 
     # -------------------------------------------------------------------------
     # ウィンドウ・スタイル初期化
@@ -1446,6 +1817,13 @@ class KeyCleanLockApp:
             pady=2,
         ).pack(side=tk.LEFT, padx=(8, 0), pady=(3, 0))
 
+        self.btn_help = self._create_secondary_button(
+            header,
+            text="使い方・ヘルプ",
+            command=self._open_help_dialog,
+        )
+        self.btn_help.pack(side=tk.RIGHT)
+
         # --- ステータスカード ---
         self.status_card = tk.Frame(
             self.normal_frame,
@@ -1541,7 +1919,6 @@ class KeyCleanLockApp:
             self.normal_frame,
             height=58,
             radius=12,
-            compact=False,
             on_trigger=self._handle_action_trigger,
             on_hint=self._show_temporary_hint,
         )
@@ -1645,10 +2022,43 @@ class KeyCleanLockApp:
         )
         self.lbl_last_key.pack(fill=tk.X)
 
-        # 直近のキー履歴バッジ行
+        # 直近のキー履歴バッジ行（事前作成したウィジェットを再利用して高速描画）
         self.recent_keys_frame = tk.Frame(monitor_card, bg=Theme.BG_CARD, height=28)
         self.recent_keys_frame.pack(fill=tk.X)
         self.recent_keys_frame.pack_propagate(False)
+
+        self.lbl_recent_placeholder = tk.Label(
+            self.recent_keys_frame,
+            text="ロック中にキーや無効エリアをクリックすると、ブロックされた操作がここに表示されます。",
+            bg=Theme.BG_CARD,
+            fg=Theme.TEXT_MUTED,
+            font=(Theme.FONT_FAMILY, 8),
+            anchor="w",
+        )
+        self.lbl_recent_prefix = tk.Label(
+            self.recent_keys_frame,
+            text="直近:",
+            bg=Theme.BG_CARD,
+            fg=Theme.TEXT_MUTED,
+            font=(Theme.FONT_FAMILY, 8),
+        )
+        self._recent_chip_labels: list[tk.Label] = []
+        for idx in range(MAX_RECENT_KEYS):
+            is_latest = idx == 0
+            chip = tk.Label(
+                self.recent_keys_frame,
+                text="",
+                bg=Theme.CHIP_LATEST_BG if is_latest else Theme.CHIP_BG,
+                fg=Theme.CHIP_LATEST_TEXT if is_latest else Theme.TEXT_SECONDARY,
+                font=(Theme.FONT_FAMILY, 8, "bold" if is_latest else "normal"),
+                padx=7,
+                pady=2,
+                highlightbackground=(
+                    Theme.CHIP_LATEST_BORDER if is_latest else Theme.CHIP_BORDER
+                ),
+                highlightthickness=1,
+            )
+            self._recent_chip_labels.append(chip)
         self._render_recent_keys()
 
         # --- 設定カード ---
@@ -1791,7 +2201,7 @@ class KeyCleanLockApp:
 
         self.chk_block_outside_mouse = tk.Checkbutton(
             opt_row2,
-            text="ロック中は本アプリ以外のマウス・タッチパッドクリックを無効にする",
+            text="ロック中は解除ボタン・+1分延長ボタン以外のクリックを無効にする",
             variable=self.block_outside_mouse_var,
             bg=Theme.BG_CARD,
             fg=Theme.TEXT_PRIMARY,
@@ -1904,15 +2314,13 @@ class KeyCleanLockApp:
         if self._is_locked:
             self._update_allowed_click_rects()
 
-    def _update_allowed_click_rects(self) -> None:
-        """ロック中にクリックを許可するボタン（ロック解除・+1分延長）の画面座標を更新する。"""
-        if not self._is_locked:
-            self.blocker.set_allowed_rects(())
-            return
-
+    def _compute_allowed_click_rects(
+        self, *, include_extend: bool
+    ) -> tuple[tuple[int, int, int, int], ...]:
+        """ロック中にクリックを許可するボタン（ロック解除・+1分延長）の画面座標を計算する。"""
         rects: list[tuple[int, int, int, int]] = []
         widgets: list[tk.Misc] = [self.action_button]
-        if self._auto_unlock_deadline is not None and str(self.btn_extend_timer["state"]) != tk.DISABLED:
+        if include_extend:
             widgets.append(self.btn_extend_timer)
 
         for widget in widgets:
@@ -1928,13 +2336,59 @@ class KeyCleanLockApp:
             except tk.TclError:
                 pass
 
-        self.blocker.set_allowed_rects(tuple(rects))
+        return tuple(rects)
+
+    def _update_allowed_click_rects(self) -> None:
+        if not self._is_locked:
+            self.blocker.set_allowed_rects(())
+            return
+        include_extend = (
+            self._auto_unlock_deadline is not None
+            and str(self.btn_extend_timer["state"]) != tk.DISABLED
+        )
+        self.blocker.set_allowed_rects(
+            self._compute_allowed_click_rects(include_extend=include_extend)
+        )
+
+    def _open_help_dialog(self) -> None:
+        if self._is_locked:
+            return
+        if self._help_window is not None:
+            try:
+                if self._help_window.winfo_exists():
+                    self._help_window.deiconify()
+                    self._help_window.lift()
+                    self._help_window.focus_force()
+                    return
+            except tk.TclError:
+                pass
+            self._help_window = None
+
+        self._help_window = HelpDialog(
+            self.root,
+            load_help_markdown(),
+            on_closed=self._on_help_dialog_closed,
+        )
+
+    def _on_help_dialog_closed(self) -> None:
+        self._help_window = None
+
+    def _close_help_dialog_if_open(self) -> None:
+        if self._help_window is not None:
+            win = self._help_window
+            self._help_window = None
+            try:
+                if win.winfo_exists():
+                    win.destroy()
+            except tk.TclError:
+                pass
 
     def _apply_lock_controls_state(self) -> None:
         """ロック中はロック解除ボタンと +1分延長ボタン以外の全コントロールを無効化する。"""
         ctrl_state = tk.DISABLED if self._is_locked else tk.NORMAL
         combo_state = "disabled" if self._is_locked else "readonly"
 
+        self.btn_help.configure(state=ctrl_state)
         self.btn_clear_log.configure(state=ctrl_state)
         self.btn_save_settings.configure(state=ctrl_state)
         for rb in self.radio_unlock_modes:
@@ -2033,7 +2487,7 @@ class KeyCleanLockApp:
 
     def _handle_action_trigger(self) -> None:
         if self._is_locked:
-            self._unlock_keyboard(reason="マウス操作によりキーボードロックを解除しました。")
+            self._unlock_keyboard(reason="マウス操作によりロックを解除しました。")
         else:
             self._lock_keyboard()
 
@@ -2041,13 +2495,25 @@ class KeyCleanLockApp:
         if self._is_locked:
             return
 
+        self._close_help_dialog_if_open()
+
+        timer_sec = self._get_selected_timer_seconds()
+        block_outside = bool(self.block_outside_mouse_var.get())
+        self.root.update_idletasks()
+        initial_rects = (
+            self._compute_allowed_click_rects(include_extend=timer_sec > 0)
+            if block_outside
+            else ()
+        )
+
         ok, err_msg = self.blocker.start(
-            block_outside_mouse=self.block_outside_mouse_var.get()
+            block_outside_mouse=block_outside,
+            allowed_rects=initial_rects,
         )
         if not ok:
             messagebox.showerror(
                 "ロック開始エラー",
-                f"キーボードロックを開始できませんでした。\n\n{err_msg}",
+                f"ロックを開始できませんでした。\n\n{err_msg}",
                 parent=self.root,
             )
             return
@@ -2057,8 +2523,8 @@ class KeyCleanLockApp:
         self._blocked_count = 0
         self._last_key_name = "—"
         self._recent_keys.clear()
+        self._last_timer_cache = None
 
-        timer_sec = self._get_selected_timer_seconds()
         if timer_sec > 0:
             self._auto_unlock_total_sec = float(timer_sec)
             self._auto_unlock_deadline = self._lock_started_at + timer_sec
@@ -2077,9 +2543,12 @@ class KeyCleanLockApp:
             play_feedback_sound("lock")
 
         self._refresh_all_ui()
+        self.root.update_idletasks()
         self._update_allowed_click_rects()
+        self._start_ui_loop()
 
     def _unlock_keyboard(self, reason: str = "") -> None:
+        self._stop_ui_loop()
         if not self._is_locked:
             self.blocker.stop()
             return
@@ -2090,6 +2559,7 @@ class KeyCleanLockApp:
         self._lock_started_at = None
         self._auto_unlock_deadline = None
         self._auto_unlock_total_sec = 0.0
+        self._last_timer_cache = None
 
         self._apply_topmost_state()
 
@@ -2105,18 +2575,12 @@ class KeyCleanLockApp:
             return
         self._auto_unlock_deadline += 60.0
         self._auto_unlock_total_sec += 60.0
+        self._last_timer_cache = None
         self._update_timer_display()
         self._show_temporary_hint("自動解除タイマーを 1 分延長しました。", duration_ms=2500)
 
     def _on_timer_preset_changed(self, _event: tk.Event) -> None:
-        if self._is_locked:
-            timer_sec = self._get_selected_timer_seconds()
-            if timer_sec > 0:
-                self._auto_unlock_total_sec = float(timer_sec)
-                self._auto_unlock_deadline = time.monotonic() + timer_sec
-            else:
-                self._auto_unlock_total_sec = 0.0
-                self._auto_unlock_deadline = None
+        self._last_timer_cache = None
         self._update_timer_display()
         self._refresh_save_status()
 
@@ -2160,8 +2624,10 @@ class KeyCleanLockApp:
             self.root.deiconify()
             self.root.lift()
             self._apply_topmost_state()
+            self.root.update_idletasks()
+            self._update_allowed_click_rects()
             self._show_temporary_hint(
-                "アプリ外クリック無効中は最小化できません（解除後に最小化できます）。",
+                "クリック無効化中は最小化できません（解除後に最小化できます）。",
                 duration_ms=3000,
             )
         except tk.TclError:
@@ -2174,40 +2640,51 @@ class KeyCleanLockApp:
         self._refresh_monitor_ui()
 
     # -------------------------------------------------------------------------
-    # UI 更新・定期ポーリングループ
+    # UI 更新・定期ポーリングループ（ロック中のみ稼働して省電力化）
     # -------------------------------------------------------------------------
 
     def _start_ui_loop(self) -> None:
-        self._tick_ui_loop()
+        self._stop_ui_loop()
+        if self._is_locked:
+            self._ui_loop_id = self.root.after(100, self._tick_ui_loop)
+
+    def _stop_ui_loop(self) -> None:
+        if self._ui_loop_id is not None:
+            try:
+                self.root.after_cancel(self._ui_loop_id)
+            except tk.TclError:
+                pass
+            self._ui_loop_id = None
 
     def _tick_ui_loop(self) -> None:
+        self._ui_loop_id = None
+        if not self._is_locked:
+            return
+
+        # ブロックされた入力イベントをまとめて反映（キー名解決もここで実行）
+        events, dropped = self.blocker.drain_events()
+        if events or dropped:
+            self._blocked_count += len(events) + dropped
+            for ev in events:
+                key_name = ev.display_name
+                self._last_key_name = key_name
+                self._recent_keys.appendleft(key_name)
+            self._refresh_monitor_ui()
+
+        # タイマー更新と自動解除チェック
+        if self._auto_unlock_deadline is not None:
+            remaining = self._auto_unlock_deadline - time.monotonic()
+            if remaining <= 0:
+                self._unlock_keyboard(
+                    reason="自動解除タイマーの満了により、入力を復帰しました。"
+                )
+                return
+            self._update_timer_display()
+        else:
+            self._update_timer_display()
+
         if self._is_locked:
-            # ブロックされたキーイベントをまとめて反映
-            events = self.blocker.drain_events()
-            if events:
-                for ev in events:
-                    self._blocked_count += 1
-                    key_name = ev.display_name
-                    self._last_key_name = key_name
-                    self._recent_keys.appendleft(key_name)
-                self._refresh_monitor_ui()
-
-            # タイマー更新と自動解除チェック
-            if self._auto_unlock_deadline is not None:
-                remaining = self._auto_unlock_deadline - time.monotonic()
-                if remaining <= 0:
-                    self._unlock_keyboard(
-                        reason="自動解除タイマーの満了により、キーボード入力を復帰しました。"
-                    )
-                else:
-                    self._update_timer_display()
-            else:
-                self._update_timer_display()
-
-            if self._is_locked:
-                self._update_allowed_click_rects()
-
-        self._ui_loop_id = self.root.after(100, self._tick_ui_loop)
+            self._ui_loop_id = self.root.after(100, self._tick_ui_loop)
 
     def _refresh_all_ui(self) -> None:
         self._refresh_status_card()
@@ -2236,7 +2713,7 @@ class KeyCleanLockApp:
             title_fg = Theme.IDLE_TEXT
             title_text = "待機中（入力は有効です）"
             if block_outside:
-                desc_text = "下のボタンをクリックすると、キー入力と本アプリ以外のクリックを無効化します。"
+                desc_text = "下のボタンでキー入力と解除・延長ボタン以外のクリックを無効化します。"
             else:
                 desc_text = "下のボタンをクリックすると、キーボード入力をすべて無効化します。"
 
@@ -2310,85 +2787,73 @@ class KeyCleanLockApp:
         self._render_recent_keys()
 
     def _render_recent_keys(self) -> None:
-        for child in self.recent_keys_frame.winfo_children():
-            child.destroy()
-
         if not self._recent_keys:
-            tk.Label(
-                self.recent_keys_frame,
-                text="ロック中にキーやアプリ外クリックを行うと、ブロックされた操作がここに表示されます。",
-                bg=Theme.BG_CARD,
-                fg=Theme.TEXT_MUTED,
-                font=(Theme.FONT_FAMILY, 8),
-                anchor="w",
-            ).pack(side=tk.LEFT, pady=3)
+            self.lbl_recent_prefix.pack_forget()
+            for chip in self._recent_chip_labels:
+                chip.pack_forget()
+            if not self.lbl_recent_placeholder.winfo_manager():
+                self.lbl_recent_placeholder.pack(side=tk.LEFT, pady=3)
             return
 
-        tk.Label(
-            self.recent_keys_frame,
-            text="直近:",
-            bg=Theme.BG_CARD,
-            fg=Theme.TEXT_MUTED,
-            font=(Theme.FONT_FAMILY, 8),
-        ).pack(side=tk.LEFT, padx=(0, 6))
+        self.lbl_recent_placeholder.pack_forget()
+        if not self.lbl_recent_prefix.winfo_manager():
+            self.lbl_recent_prefix.pack(side=tk.LEFT, padx=(0, 6))
 
-        for idx, key_name in enumerate(self._recent_keys):
-            is_latest = idx == 0
-            chip_bg = Theme.CHIP_LATEST_BG if is_latest else Theme.CHIP_BG
-            chip_border = Theme.CHIP_LATEST_BORDER if is_latest else Theme.CHIP_BORDER
-            chip_fg = Theme.CHIP_LATEST_TEXT if is_latest else Theme.TEXT_SECONDARY
-            chip = tk.Label(
-                self.recent_keys_frame,
-                text=key_name,
-                bg=chip_bg,
-                fg=chip_fg,
-                font=(Theme.FONT_FAMILY, 8, "bold" if is_latest else "normal"),
-                padx=7,
-                pady=2,
-                highlightbackground=chip_border,
-                highlightthickness=1,
-            )
-            chip.pack(side=tk.LEFT, padx=(0, 5))
+        count = len(self._recent_keys)
+        for idx, chip in enumerate(self._recent_chip_labels):
+            if idx < count:
+                chip.configure(text=self._recent_keys[idx])
+                if not chip.winfo_manager():
+                    chip.pack(side=tk.LEFT, padx=(0, 5))
+            else:
+                chip.pack_forget()
 
     def _update_timer_display(self) -> None:
         if not self._is_locked or self._lock_started_at is None:
-            self.lbl_elapsed.configure(text="経過時間: 00:00")
             timer_sec = self._get_selected_timer_seconds()
+            elapsed_text = "経過時間: 00:00"
             if timer_sec > 0:
-                self.lbl_remaining.configure(
-                    text=f"自動解除設定: {self._format_mmss(timer_sec)}",
-                    fg=Theme.TEXT_SECONDARY,
-                )
+                rem_text = f"自動解除設定: {self._format_mmss(timer_sec)}"
+                rem_fg = Theme.TEXT_SECONDARY
             else:
-                self.lbl_remaining.configure(
-                    text="自動解除設定: なし",
-                    fg=Theme.TEXT_MUTED,
-                )
+                rem_text = "自動解除設定: なし"
+                rem_fg = Theme.TEXT_MUTED
+            cache_key = (elapsed_text, rem_text, 0, tk.DISABLED)
+            if self._last_timer_cache == cache_key:
+                return
+            self._last_timer_cache = cache_key
+            self.lbl_elapsed.configure(text=elapsed_text)
+            self.lbl_remaining.configure(text=rem_text, fg=rem_fg)
             self.timer_progress.configure(value=0.0)
             self.btn_extend_timer.configure(state=tk.DISABLED)
             return
 
         elapsed = max(0.0, time.monotonic() - self._lock_started_at)
-        self.lbl_elapsed.configure(
-            text=f"経過時間: {self._format_mmss(elapsed, round_up=False)}"
-        )
+        elapsed_text = f"経過時間: {self._format_mmss(elapsed, round_up=False)}"
 
         if self._auto_unlock_deadline is not None and self._auto_unlock_total_sec > 0:
             remaining = max(0.0, self._auto_unlock_deadline - time.monotonic())
             ratio = min(100.0, max(0.0, (remaining / self._auto_unlock_total_sec) * 100.0))
-            self.lbl_remaining.configure(
-                text=f"自動解除まで: {self._format_mmss(remaining, round_up=True)}",
-                fg=Theme.LOCKED_TEXT,
-            )
-            self.timer_progress.configure(value=ratio)
-            self.btn_extend_timer.configure(state=tk.NORMAL)
+            rem_text = f"自動解除まで: {self._format_mmss(remaining, round_up=True)}"
+            rem_fg = Theme.LOCKED_TEXT
+            extend_state = tk.NORMAL
+            ratio_bucket = int(round(ratio * 2))
         else:
-            self.lbl_remaining.configure(
-                text="自動解除: なし（手動解除）",
-                fg=Theme.TEXT_SECONDARY,
-            )
-            self.timer_progress.configure(value=100.0)
-            self.btn_extend_timer.configure(state=tk.DISABLED)
+            rem_text = "自動解除: なし（手動解除）"
+            rem_fg = Theme.TEXT_SECONDARY
+            ratio = 100.0
+            extend_state = tk.DISABLED
+            ratio_bucket = 200
+
+        cache_key = (elapsed_text, rem_text, ratio_bucket, extend_state)
+        if self._last_timer_cache == cache_key:
+            return
+        self._last_timer_cache = cache_key
+
+        self.lbl_elapsed.configure(text=elapsed_text)
+        self.lbl_remaining.configure(text=rem_text, fg=rem_fg)
+        self.timer_progress.configure(value=ratio)
+        self.btn_extend_timer.configure(state=extend_state)
 
     def _set_default_hint(self, text: str) -> None:
         if self._hint_clear_id is not None:
@@ -2449,12 +2914,16 @@ class KeyCleanLockApp:
     # -------------------------------------------------------------------------
 
     def cleanup(self) -> None:
-        if self._ui_loop_id is not None:
+        self._close_help_dialog_if_open()
+        self._stop_ui_loop()
+        if hasattr(self, "action_button"):
+            self.action_button.cleanup()
+        if self._hint_clear_id is not None:
             try:
-                self.root.after_cancel(self._ui_loop_id)
+                self.root.after_cancel(self._hint_clear_id)
             except tk.TclError:
                 pass
-            self._ui_loop_id = None
+            self._hint_clear_id = None
         if self._save_status_clear_id is not None:
             try:
                 self.root.after_cancel(self._save_status_clear_id)
